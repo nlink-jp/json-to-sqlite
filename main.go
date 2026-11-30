@@ -102,7 +102,6 @@ func main() {
 	fmt.Printf("Successfully processed %d objects into table '%s' in database '%s'.\n", len(data), *tableName, *outputDB)
 }
 
-
 func getInputReader(args []string) (io.Reader, error) {
 	if len(args) > 0 {
 		filePath := args[0]
