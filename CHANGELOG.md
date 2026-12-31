@@ -20,6 +20,14 @@
   account that built them.
 - The Linux and Windows builds in a container use Go 1.27.5, as the macOS build does.
   Go 1.27.4 there carried GO-2026-7038 in its standard library.
+- Input in which no field has a value (`[{"a":null}]`, `[{}]`) is refused with a
+  message. It crashed when the table existed and gave an SQL syntax error when it
+  did not.
+- A table or column whose name differs from an existing one only in case is the
+  existing one, as it is to SQLite. Such input failed. Two fields of one input
+  that differ only in case are refused by name.
+- Numbers inside nested objects and arrays keep the digits they were written
+  with. Integers above 2^53 were stored changed.
 
 ## v1.3.1 - 2026-11-14
 

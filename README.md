@@ -84,6 +84,8 @@ JSON types are mapped to SQLite types as follows:
 
 If multiple objects have the same key but different data types, the column type will be promoted to `TEXT` to ensure all data can be stored without loss.
 
+SQLite ignores the case of ASCII letters in names: a field `id` goes into an existing column `ID`, and input with both `id` and `ID` is refused. So is input in which no field has a value, since no column can be made from it.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

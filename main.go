@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"flag"
@@ -124,16 +125,30 @@ func decodeJSON(reader io.Reader) ([]map[string]interface{}, error) {
 	}
 
 	var data []map[string]interface{}
-	if json.Unmarshal(content, &data) == nil {
+	if unmarshalExact(content, &data) == nil {
 		return data, nil
 	}
 
 	var singleObject map[string]interface{}
-	if json.Unmarshal(content, &singleObject) == nil {
+	if unmarshalExact(content, &singleObject) == nil {
 		return []map[string]interface{}{singleObject}, nil
 	}
 
 	return nil, fmt.Errorf("failed to decode JSON as an array of objects or a single object")
+}
+
+// unmarshalExact is json.Unmarshal keeping each number as it was written, so
+// that a nested value is stored with the digits it came with.
+func unmarshalExact(content []byte, v interface{}) error {
+	dec := json.NewDecoder(bytes.NewReader(content))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("unexpected data after the JSON value")
+	}
+	return nil
 }
 
 func openDatabase(dbPath string) (*sql.DB, error) {
@@ -158,12 +173,12 @@ func inferSchema(data []map[string]interface{}) map[string]string {
 			if value == nil {
 				continue // Cannot infer type from null, wait for a non-null value
 			}
-			switch reflect.TypeOf(value).Kind() {
-			case reflect.String:
+			switch value.(type) {
+			case string:
 				currentType = "TEXT"
-			case reflect.Float64:
+			case json.Number:
 				currentType = "REAL"
-			case reflect.Bool:
+			case bool:
 				currentType = "INTEGER"
 			default:
 				// For complex types (objects, arrays), serialize as JSON string
@@ -182,11 +197,46 @@ func inferSchema(data []map[string]interface{}) map[string]string {
 	return columnTypes
 }
 
+// foldName is the form SQLite compares identifiers in: it ignores the case of
+// ASCII letters and of no others.
+func foldName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, name)
+}
+
+// checkColumnNames refuses fields SQLite would take for one column. An INSERT
+// naming both would keep one value and drop the other without an error.
+func checkColumnNames(schema map[string]string) error {
+	names := make([]string, 0, len(schema))
+	for name := range schema {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	seen := make(map[string]string, len(names))
+	for _, name := range names {
+		if first, ok := seen[foldName(name)]; ok {
+			return fmt.Errorf("fields %q and %q differ only in case, and SQLite has one column for both", first, name)
+		}
+		seen[foldName(name)] = name
+	}
+	return nil
+}
+
 func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]string, error) {
 	inferredSchema := inferSchema(data)
+	if len(inferredSchema) == 0 {
+		return nil, fmt.Errorf("no field has a value: a column cannot be made from empty objects or nulls alone")
+	}
+	if err := checkColumnNames(inferredSchema); err != nil {
+		return nil, err
+	}
 
 	var tableExists bool
-	query := "SELECT name FROM sqlite_master WHERE type='table' AND name=?"
+	query := "SELECT name FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE"
 	err := db.QueryRow(query, tableName).Scan(&tableName)
 	if err == nil {
 		tableExists = true
@@ -227,11 +277,14 @@ func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]
 			if err := rows.Scan(&cid, &name, &colType, &notnull, &dfltValue, &pk); err != nil {
 				return nil, fmt.Errorf("failed to scan table info row: %w", err)
 			}
-			existingColumns[name] = true
+			existingColumns[foldName(name)] = true
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("failed to read table info: %w", err)
 		}
 
 		for colName, colType := range inferredSchema {
-			if !existingColumns[colName] {
+			if !existingColumns[foldName(colName)] {
 				alterQuery := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", quoteIdentifier(tableName), quoteIdentifier(colName), colType)
 				_, err := db.Exec(alterQuery)
 				if err != nil {
@@ -283,6 +336,16 @@ func insertData(db *sql.DB, tableName string, columns []string, data []map[strin
 			val, ok := row[col]
 			if !ok || val == nil {
 				values[i] = nil
+				continue
+			}
+
+			if number, isNumber := val.(json.Number); isNumber {
+				f, err := number.Float64()
+				if err != nil {
+					_ = tx.Rollback()
+					return fmt.Errorf("number out of range in column '%s': %w", col, err)
+				}
+				values[i] = f
 				continue
 			}
 
