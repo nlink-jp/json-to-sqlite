@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v1.4.0 - 2026-12-31
+
 ### Changed
 
 - The Linux and Windows builds are scanned with `govulncheck` inside the
