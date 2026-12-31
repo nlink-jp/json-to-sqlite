@@ -11,6 +11,12 @@
   load, so `make vuln` could only ever judge the darwin build. The container
   installs `govulncheck` by version (`GOVULNCHECK_VERSION` in the Makefile).
 
+### Fixed
+
+- Release archives no longer contain the absolute paths of the machine that built
+  them (`go build -trimpath`), and `make verify-release` refuses an
+  archive that does.
+
 ## v1.3.1 - 2026-11-14
 
 ### Security
