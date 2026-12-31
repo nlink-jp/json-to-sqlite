@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"os"
 	"reflect"
 	"sort"
@@ -90,12 +91,12 @@ func main() {
 	}
 	defer func() { _ = db.Close() }()
 
-	finalColumns, err := setupTable(db, *tableName, data)
+	finalColumns, columnTypes, err := setupTable(db, *tableName, data)
 	if err != nil {
 		log.Fatalf("Error setting up table: %v", err)
 	}
 
-	err = insertData(db, *tableName, finalColumns, data)
+	err = insertData(db, *tableName, finalColumns, columnTypes, data)
 	if err != nil {
 		log.Fatalf("Error inserting data: %v", err)
 	}
@@ -165,36 +166,101 @@ func quoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// integerLiteral reads a JSON number written as a plain integer.
+func integerLiteral(number json.Number) (*big.Int, bool) {
+	return new(big.Int).SetString(number.String(), 10)
+}
+
+// exactInReal reports whether a REAL column holds the integer unchanged.
+func exactInReal(i *big.Int) bool {
+	_, accuracy := new(big.Float).SetInt(i).Float64()
+	return accuracy == big.Exact
+}
+
+// numberType is the narrowest departure from REAL that keeps the number: an
+// integer REAL would round needs INTEGER, or TEXT when it is beyond 64 bits.
+func numberType(number json.Number) string {
+	i, isInteger := integerLiteral(number)
+	switch {
+	case !isInteger || exactInReal(i):
+		return "REAL"
+	case i.IsInt64():
+		return "INTEGER"
+	default:
+		return "TEXT"
+	}
+}
+
 func inferSchema(data []map[string]interface{}) map[string]string {
 	columnTypes := make(map[string]string)
+	booleans := make(map[string]bool)
+	numbers := make(map[string]bool)
 	for _, row := range data {
 		for key, value := range row {
-			var currentType string
 			if value == nil {
 				continue // Cannot infer type from null, wait for a non-null value
 			}
-			switch value.(type) {
-			case string:
-				currentType = "TEXT"
+			currentType := "TEXT" // strings, and objects and arrays as JSON text
+			switch v := value.(type) {
 			case json.Number:
-				currentType = "REAL"
+				currentType = numberType(v)
+				numbers[key] = true
 			case bool:
 				currentType = "INTEGER"
-			default:
-				// For complex types (objects, arrays), serialize as JSON string
-				currentType = "TEXT"
+				booleans[key] = true
 			}
 
-			if existingType, ok := columnTypes[key]; ok {
-				if existingType != currentType && existingType != "TEXT" {
-					columnTypes[key] = "TEXT" // Upgrade to TEXT if types conflict
-				}
-			} else {
+			switch existingType := columnTypes[key]; {
+			case currentType == "TEXT" || existingType == "TEXT" || (numbers[key] && booleans[key]):
+				columnTypes[key] = "TEXT" // Upgrade to TEXT if types conflict
+			case existingType == "INTEGER":
+				// Holds the integers REAL would round, and fractions as well.
+			default:
 				columnTypes[key] = currentType
 			}
 		}
 	}
 	return columnTypes
+}
+
+// numberValue is what to store for a number in a column of the declared type.
+// It fails rather than store another number than the one in the input.
+func numberValue(number json.Number, declaredType string) (interface{}, error) {
+	affinity := columnAffinity(declaredType)
+	if affinity == "TEXT" {
+		return number.String(), nil
+	}
+	if i, isInteger := integerLiteral(number); isInteger && !exactInReal(i) {
+		if affinity == "REAL" || !i.IsInt64() {
+			return nil, fmt.Errorf("the column's type %q cannot hold %s exactly; load the data into a new table", declaredType, number)
+		}
+		return i.Int64(), nil
+	}
+	f, err := number.Float64()
+	if err != nil {
+		return nil, fmt.Errorf("number out of range: %w", err)
+	}
+	return f, nil
+}
+
+// columnAffinity follows SQLite's rules for a declared type
+// (https://www.sqlite.org/datatype3.html, section 3.1), in their order.
+func columnAffinity(declaredType string) string {
+	declared := strings.ToUpper(declaredType)
+	for _, rule := range []struct{ part, affinity string }{
+		{"INT", "INTEGER"},
+		{"CHAR", "TEXT"}, {"CLOB", "TEXT"}, {"TEXT", "TEXT"},
+		{"BLOB", "BLOB"},
+		{"REAL", "REAL"}, {"FLOA", "REAL"}, {"DOUB", "REAL"},
+	} {
+		if strings.Contains(declared, rule.part) {
+			return rule.affinity
+		}
+	}
+	if declared == "" {
+		return "BLOB"
+	}
+	return "NUMERIC"
 }
 
 // foldName is the form SQLite compares identifiers in: it ignores the case of
@@ -226,13 +292,13 @@ func checkColumnNames(schema map[string]string) error {
 	return nil
 }
 
-func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]string, error) {
+func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]string, map[string]string, error) {
 	inferredSchema := inferSchema(data)
 	if len(inferredSchema) == 0 {
-		return nil, fmt.Errorf("no field has a value: a column cannot be made from empty objects or nulls alone")
+		return nil, nil, fmt.Errorf("no field has a value: a column cannot be made from empty objects or nulls alone")
 	}
 	if err := checkColumnNames(inferredSchema); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var tableExists bool
@@ -241,7 +307,7 @@ func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]
 	if err == nil {
 		tableExists = true
 	} else if err != sql.ErrNoRows {
-		return nil, fmt.Errorf("failed to check if table exists: %w", err)
+		return nil, nil, fmt.Errorf("failed to check if table exists: %w", err)
 	}
 
 	if !tableExists {
@@ -253,7 +319,7 @@ func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]
 		createQuery := fmt.Sprintf("CREATE TABLE %s (%s)", quoteIdentifier(tableName), strings.Join(columns, ", "))
 		_, err := db.Exec(createQuery)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create table: %w", err)
+			return nil, nil, fmt.Errorf("failed to create table: %w", err)
 		}
 	} else {
 		// Table exists, check for missing columns
@@ -262,11 +328,11 @@ func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]
 		pragmaQuery := "PRAGMA table_info(" + `"` + strings.ReplaceAll(tableName, `"`, `""`) + `"` + ")"
 		rows, err := db.Query(pragmaQuery)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get existing table info: %w", err)
+			return nil, nil, fmt.Errorf("failed to get existing table info: %w", err)
 		}
 		defer func() { _ = rows.Close() }()
 
-		existingColumns := make(map[string]bool)
+		existingColumns := make(map[string]string)
 		for rows.Next() {
 			var cid int
 			var name string
@@ -275,35 +341,37 @@ func setupTable(db *sql.DB, tableName string, data []map[string]interface{}) ([]
 			var dfltValue interface{}
 			var pk int
 			if err := rows.Scan(&cid, &name, &colType, &notnull, &dfltValue, &pk); err != nil {
-				return nil, fmt.Errorf("failed to scan table info row: %w", err)
+				return nil, nil, fmt.Errorf("failed to scan table info row: %w", err)
 			}
-			existingColumns[foldName(name)] = true
+			existingColumns[foldName(name)] = colType
 		}
 		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("failed to read table info: %w", err)
+			return nil, nil, fmt.Errorf("failed to read table info: %w", err)
 		}
 
 		for colName, colType := range inferredSchema {
-			if !existingColumns[foldName(colName)] {
+			if existingType, exists := existingColumns[foldName(colName)]; exists {
+				inferredSchema[colName] = existingType
+			} else {
 				alterQuery := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", quoteIdentifier(tableName), quoteIdentifier(colName), colType)
 				_, err := db.Exec(alterQuery)
 				if err != nil {
-					return nil, fmt.Errorf("failed to add column '%s': %w", colName, err)
+					return nil, nil, fmt.Errorf("failed to add column '%s': %w", colName, err)
 				}
 			}
 		}
 	}
 
-	// Return the final list of columns that should be in the table
+	// Return the columns to fill, and the type each has in the table
 	finalColumns := make([]string, 0, len(inferredSchema))
 	for colName := range inferredSchema {
 		finalColumns = append(finalColumns, colName)
 	}
 	sort.Strings(finalColumns)
-	return finalColumns, nil
+	return finalColumns, inferredSchema, nil
 }
 
-func insertData(db *sql.DB, tableName string, columns []string, data []map[string]interface{}) error {
+func insertData(db *sql.DB, tableName string, columns []string, columnTypes map[string]string, data []map[string]interface{}) error {
 	if len(data) == 0 {
 		return nil
 	}
@@ -340,12 +408,12 @@ func insertData(db *sql.DB, tableName string, columns []string, data []map[strin
 			}
 
 			if number, isNumber := val.(json.Number); isNumber {
-				f, err := number.Float64()
+				value, err := numberValue(number, columnTypes[col])
 				if err != nil {
 					_ = tx.Rollback()
-					return fmt.Errorf("number out of range in column '%s': %w", col, err)
+					return fmt.Errorf("column '%s': %w", col, err)
 				}
-				values[i] = f
+				values[i] = value
 				continue
 			}
 

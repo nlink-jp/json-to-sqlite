@@ -26,8 +26,12 @@
 - A table or column whose name differs from an existing one only in case is the
   existing one, as it is to SQLite. Such input failed. Two fields of one input
   that differ only in case are refused by name.
-- Numbers inside nested objects and arrays keep the digits they were written
-  with. Integers above 2^53 were stored changed.
+- Integers above 2^53 keep their value. They were rounded: 9007199254740993 was
+  stored as 9007199254740992. A new column that has one is `INTEGER`, or `TEXT`
+  beyond 64 bits; other number columns stay `REAL`. An existing column whose type
+  would round the integer refuses the input, and no row is added.
+- Numbers in a `TEXT` column, and inside nested objects and arrays, are stored as
+  they were written. `1` beside a string was stored as `1.0`.
 
 ## v1.3.1 - 2026-11-14
 

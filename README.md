@@ -77,12 +77,14 @@ make package
 ### Type Mapping
 JSON types are mapped to SQLite types as follows:
 -   `string` -> `TEXT`
--   `number` -> `REAL`
+-   `number` -> `REAL`, or `INTEGER` when the column has an integer that `REAL` would round (above 2^53), or `TEXT` when that integer does not fit in 64 bits
 -   `boolean` -> `INTEGER` (1 for `true`, 0 for `false`)
 -   `array` -> `TEXT` (stored as a JSON string)
 -   `object` -> `TEXT` (stored as a JSON string)
 
 If multiple objects have the same key but different data types, the column type will be promoted to `TEXT` to ensure all data can be stored without loss.
+
+Numbers in a `TEXT` column are stored as they were written. When an existing column's type would round an integer, the input is refused and no row is added; load it into a new table.
 
 SQLite ignores the case of ASCII letters in names: a field `id` goes into an existing column `ID`, and input with both `id` and `ID` is refused. So is input in which no field has a value, since no column can be made from it.
 
