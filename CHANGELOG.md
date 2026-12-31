@@ -18,6 +18,8 @@
   archive that does.
 - Linux archives record `root:root` as the owner of every file. They named the
   account that built them.
+- The Linux and Windows builds in a container use Go 1.27.5, as the macOS build does.
+  Go 1.27.4 there carried GO-2026-7038 in its standard library.
 
 ## v1.3.1 - 2026-11-14
 
