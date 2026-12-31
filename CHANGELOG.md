@@ -32,6 +32,8 @@
   would round the integer refuses the input, and no row is added.
 - Numbers in a `TEXT` column, and inside nested objects and arrays, are stored as
   they were written. `1` beside a string was stored as `1.0`.
+- The macOS binary is rebuilt with Go 1.27.5 too: the published one was built
+  with Go 1.27.4, whose standard library has GO-2026-7038.
 
 ## v1.3.1 - 2026-11-14
 
